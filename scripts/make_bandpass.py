@@ -46,7 +46,6 @@ T_CMB = 2.72548
 # the C-side cache is built.
 NU_GRID = np.arange(20.0, 600.0 + 1e-9, 0.5)
 
-
 def dBdT(nu_ghz):
     """dB_nu/dT at T_CMB, up to a constant."""
     x = H_PLANCK * nu_ghz * 1e9 / (K_BOLTZ * T_CMB)
