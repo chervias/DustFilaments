@@ -21,6 +21,131 @@
 #define T_CMB 2.72548
 #define PI 3.14159265358979323846
 
+/* ---------------------------------------------------------------------------
+   Bandpass pre-computation.
+
+   The band integral in Paint_Filament_bandpass is
+
+       sed_factor_nu[n] = sum_m W_m dnu_m S(nu_m;beta,Td) / sum_m W_m dnu_m
+
+   where W is the bandpass weight column and S the greybody SED already divided
+   by the thermo->RJ factor and by the 353 GHz pivot.  Only S depends on the
+   per-filament betadust/Tdust; everything else depends on the bandpass alone,
+   which is fixed for the whole run.  We therefore compute the nu-only pieces
+   once and keep them in a static cache, keyed on the identity of the incoming
+   Bandpass array.
+
+   Samples with zero weight are dropped at build time.  On a common grid shared
+   by several bands most samples are zero, so this is a large speedup, and it
+   also means that rows padded as (nu=0, W=0) cannot poison the sum: evaluating
+   the SED at nu=0 gives 0/0 = NaN, and NaN*0 is still NaN.
+   ------------------------------------------------------------------------- */
+typedef struct {
+	const double *src;   /* identity of the Bandpass buffer this was built from */
+	double fingerprint;  /* guards against a different array at the same address */
+	int Nfreqs;
+	int Nsamp;
+	int *nkeep;          /* [Nfreqs] number of samples with non-zero weight */
+	double *w_over_t2r;  /* [Nfreqs*Nsamp] W_m dnu_m / thermo_2_rj(nu_m) */
+	double *lognu;       /* [Nfreqs*Nsamp] log(nu_m in Hz) */
+	double *hnu_over_k;  /* [Nfreqs*Nsamp] h nu_m / k, so x_d = this/Tdust */
+	double *weight_sum;  /* [Nfreqs] sum_m W_m dnu_m over the full band */
+} BandpassCache;
+
+static BandpassCache bp_cache = {NULL,0.0,0,0,NULL,NULL,NULL,NULL,NULL};
+
+static void FilamentPaint_BandpassCacheFree(void){
+	free(bp_cache.nkeep); free(bp_cache.w_over_t2r); free(bp_cache.lognu);
+	free(bp_cache.hnu_over_k); free(bp_cache.weight_sum);
+	bp_cache.nkeep=NULL; bp_cache.w_over_t2r=NULL; bp_cache.lognu=NULL;
+	bp_cache.hnu_over_k=NULL; bp_cache.weight_sum=NULL;
+	bp_cache.src=NULL; bp_cache.Nfreqs=0; bp_cache.Nsamp=0;
+}
+
+/* Returns the cache for this bandpass, building it on first use. Callers must be
+   serial with respect to each other; Paint_Filament_* are called one filament at
+   a time from Python, so that holds. */
+static const BandpassCache *FilamentPaint_BandpassCache(const double *Bandpass_, int Nfreqs_, int Nsamp_){
+	double fp = Bandpass_[0] + Bandpass_[1] + Bandpass_[(size_t)Nfreqs_*Nsamp_*2-1];
+	if (bp_cache.src == Bandpass_ && bp_cache.Nfreqs == Nfreqs_ &&
+	    bp_cache.Nsamp == Nsamp_ && bp_cache.fingerprint == fp) return &bp_cache;
+	FilamentPaint_BandpassCacheFree();
+
+	bp_cache.nkeep       = calloc(Nfreqs_,sizeof(int));
+	bp_cache.weight_sum  = calloc(Nfreqs_,sizeof(double));
+	bp_cache.w_over_t2r  = calloc((size_t)Nfreqs_*Nsamp_,sizeof(double));
+	bp_cache.lognu       = calloc((size_t)Nfreqs_*Nsamp_,sizeof(double));
+	bp_cache.hnu_over_k  = calloc((size_t)Nfreqs_*Nsamp_,sizeof(double));
+	if (!bp_cache.nkeep || !bp_cache.weight_sum || !bp_cache.w_over_t2r || !bp_cache.lognu || !bp_cache.hnu_over_k){
+		printf("mem failure, could not allocate the bandpass cache, exiting \n");
+		exit(EXIT_FAILURE);
+	}
+
+	for(int n=0;n<Nfreqs_;n++){
+		double wsum = 0.0;
+		int k = 0;
+		for(int m=0;m<(Nsamp_-1);m++){
+			double nu       = Bandpass_[(size_t)n*Nsamp_*2+(size_t)m*2+0];
+			double nu_plus1 = Bandpass_[(size_t)n*Nsamp_*2+(size_t)(m+1)*2+0];
+			double R        = Bandpass_[(size_t)n*Nsamp_*2+(size_t)m*2+1];
+			/* A zero-response sample contributes nothing to either sum whatever its
+			   dnu, so drop it before anything else. This is what makes (nu=0,W=0)
+			   padding rows harmless: the SED at nu=0 is 0/0 = NaN, and NaN*0 is
+			   still NaN, so the old loop turned the whole map into NaN. */
+			if (R == 0.0) continue;
+			double dnu = nu_plus1 - nu;
+			if (dnu < 0.0){
+				printf("Bandpass %i has non-zero response at sample %i but the frequency grid decreases there (%.6f -> %.6f), exiting ...\n",n,m,nu,nu_plus1);
+				exit(EXIT_FAILURE);
+			}
+			if (!(nu > 0.0)){
+				printf("Bandpass %i has a non-zero response at nu=%.6f GHz (sample %i), exiting ...\n",n,nu,m);
+				exit(EXIT_FAILURE);
+			}
+			double w = R*dnu;
+			wsum += w;
+			if (w == 0.0) continue; /* repeated frequency: dnu==0 */
+			double x_cmb = H_PLANCK*nu*1.0e9/(K_BOLTZ*T_CMB);
+			double thermo_2_rj = pow(x_cmb,2)*exp(x_cmb)/pow(exp(x_cmb)-1.0,2);
+			bp_cache.w_over_t2r[(size_t)n*Nsamp_+k] = w/thermo_2_rj;
+			bp_cache.lognu[(size_t)n*Nsamp_+k]      = log(nu*1.0e9);
+			bp_cache.hnu_over_k[(size_t)n*Nsamp_+k] = H_PLANCK*nu*1.0e9/K_BOLTZ;
+			k++;
+		}
+		if (wsum == 0.0){
+			printf("Bandpass %i has zero total weight (N_individual_freqs=%i), exiting ...\n",n,Nsamp_);
+			exit(EXIT_FAILURE);
+		}
+		bp_cache.nkeep[n]      = k;
+		bp_cache.weight_sum[n] = wsum;
+	}
+	bp_cache.src = Bandpass_;
+	bp_cache.fingerprint = fp;
+	bp_cache.Nfreqs = Nfreqs_;
+	bp_cache.Nsamp  = Nsamp_;
+	return &bp_cache;
+}
+
+/* Band-integrated greybody scaling relative to the 353 GHz pivot, in K_CMB.
+   Numerically identical to the explicit loop it replaces. */
+static void FilamentPaint_SEDBandpass(const BandpassCache *c, double betadust, double Tdust, double *sed_factor_nu){
+	double x_d_353   = H_PLANCK*353.0e9/(K_BOLTZ*Tdust);
+	double x_cmb_353 = H_PLANCK*353.0e9/(K_BOLTZ*T_CMB);
+	double thermo_2_rj_353 = pow(x_cmb_353,2)*exp(x_cmb_353)/pow(exp(x_cmb_353)-1.0,2);
+	double sed_factor_353  = pow(353.0e9,betadust+1.0)/(exp(x_d_353)-1.0)/thermo_2_rj_353;
+	double power = betadust + 1.0;
+	double inv_Tdust = 1.0/Tdust;
+	for(int n=0;n<c->Nfreqs;n++){
+		const double *A = &c->w_over_t2r[(size_t)n*c->Nsamp];
+		const double *L = &c->lognu[(size_t)n*c->Nsamp];
+		const double *C = &c->hnu_over_k[(size_t)n*c->Nsamp];
+		double s = 0.0;
+		for(int k=0;k<c->nkeep[n];k++)
+			s += A[k]*exp(power*L[k])/(exp(C[k]*inv_Tdust)-1.0);
+		sed_factor_nu[n] = s/(c->weight_sum[n]*sed_factor_353);
+	}
+}
+
 static PyObject *Reject_Big_Filaments(PyObject *self, PyObject *args){
 	PyObject *sizes = NULL;
 	PyObject *thetaL = NULL;
@@ -965,6 +1090,25 @@ static PyObject *Paint_Filament_bandpass(PyObject *self, PyObject *args){
     flag = PyArray_IS_C_CONTIGUOUS(Bandpass);
     if (!flag){printf("Bandpass arr from dict. is not contiguous, exiting ...\n");exit(EXIT_FAILURE);}
 
+    /* The band loop indexes Bandpass_ as [Nfreqs, N_individual_freqs, 2] with
+       Nfreqs and N_individual_freqs coming in as separate arguments.  If they
+       disagree with the actual array, or the array is not float64, we read past
+       the end of the buffer and paint garbage without any warning. */
+    {
+        int Nfreqs_check = (int) PyLong_AsLong(Nfreqs);
+        int Nind_check   = (int) PyLong_AsLong(N_individual_freqs);
+        if (PyArray_TYPE((PyArrayObject *)Bandpass) != NPY_DOUBLE){
+            printf("Bandpass arr must be float64, exiting ...\n");exit(EXIT_FAILURE);}
+        if (PyArray_NDIM((PyArrayObject *)Bandpass) != 3){
+            printf("Bandpass arr must have 3 dimensions (Nfreqs,N_individual_freqs,2), got %i, exiting ...\n",PyArray_NDIM((PyArrayObject *)Bandpass));exit(EXIT_FAILURE);}
+        npy_intp *bp_dims = PyArray_DIMS((PyArrayObject *)Bandpass);
+        if ((int) bp_dims[0] != Nfreqs_check || (int) bp_dims[1] != Nind_check || (int) bp_dims[2] != 2){
+            printf("Bandpass arr has shape (%i,%i,%i) but (Nfreqs,N_individual_freqs,2)=(%i,%i,2), exiting ...\n",
+                   (int) bp_dims[0],(int) bp_dims[1],(int) bp_dims[2],Nfreqs_check,Nind_check);exit(EXIT_FAILURE);}
+        if (Nind_check < 2){
+            printf("N_individual_freqs=%i, the band integral needs at least 2 samples, exiting ...\n",Nind_check);exit(EXIT_FAILURE);}
+    }
+
     int nside_fixed = (int) PyLong_AsLong(nside);
     int npix_fixed  = 12*nside_fixed*nside_fixed; // this cannot be over Nside 65k, but it is highly unlikely that we will create a map at that resolution
     int resol_low_int   = (int) PyLong_AsLong(resolution_low) ;
@@ -1057,33 +1201,11 @@ static PyObject *Paint_Filament_bandpass(PyObject *self, PyObject *args){
         double betadust = PyFloat_AsDouble(betadust_arr);
         double Tdust = PyFloat_AsDouble(Tdust_arr);
         int Nfreqs_ = (int) PyLong_AsLong(Nfreqs);
-        double x_d_353 = H_PLANCK*353.0*1.e9/(K_BOLTZ*Tdust);
-        // The conversion is 
-        double x_cmb_353 = H_PLANCK*353.0e9/(K_BOLTZ*T_CMB);
-        double thermo_2_rj_353 = pow(x_cmb_353,2)*exp(x_cmb_353)/pow(exp(x_cmb_353)-1.0,2);
-        // the sed factor for 353 GHz
-        double sed_factor_353 = pow(353*1e9,betadust+1.0)/(exp(x_d_353)-1.0) / thermo_2_rj_353 ;
         double *sed_factor_nu = calloc(Nfreqs_,sizeof(double));
-        for(int n=0;n<Nfreqs_;n++){
-            // second loop around individual freqs
-            double weight_sum = 0.0;
-			for(int m=0;m<(N_individual_freqs_-1);m++){
-                double nu_individual = Bandpass_[n*N_individual_freqs_*2+m*2+0]; //here we want Bandpass_[n,m,0]
-                double nu_individual_plusone = Bandpass_[n*N_individual_freqs_*2+(m+1)*2+0]; //here we want Bandpass_[n,m,0]
-                double bandpass_individual = Bandpass_[n*N_individual_freqs_*2+m*2+1]; //here we want Bandpass_[n,m,1]
-                double x_d_nu = H_PLANCK*nu_individual*1.0e9/(K_BOLTZ*Tdust);
-                double x_cmb = H_PLANCK*nu_individual*1.0e9/(K_BOLTZ*T_CMB);
-                double thermo_2_rj = pow(x_cmb,2) * exp(x_cmb) / pow(exp(x_cmb) - 1.0,2) ; // multiplying by this factor transform thermo 2 RJ units, divide for the reverse conversion
-                sed_factor_nu[n] += (pow(nu_individual*1e9,betadust+1.0)/(exp(x_d_nu)-1.0)/thermo_2_rj/sed_factor_353)*(bandpass_individual)*(nu_individual_plusone-nu_individual)   ;
-				weight_sum += (bandpass_individual)*(nu_individual_plusone-nu_individual) ;
-            }
-            if (weight_sum == 0.0){
-                printf("Bandpass %i has zero total weight (N_individual_freqs=%i), exiting ...\n",n,N_individual_freqs_);
-                free(sed_factor_nu);
-                exit(EXIT_FAILURE);
-            }
-			sed_factor_nu[n] /= weight_sum;
-        }
+        if (!sed_factor_nu){printf("mem failure, could not allocate sed_factor_nu, exiting \n");exit(EXIT_FAILURE);}
+        // the nu-only part of the band integral is cached across filaments, only
+        // betadust/Tdust change from one filament to the next
+        FilamentPaint_SEDBandpass(FilamentPaint_BandpassCache(Bandpass_,Nfreqs_,N_individual_freqs_),betadust,Tdust,sed_factor_nu);
         // Now I will run FilamentPaint_CalculateDistances and FilamentPaint_RiemannIntegrator over the tqumap itself
         if (nside_fixed > nside_variable){
             // This means the filament is bigger than the fixed resolution and we have to upgrade the map
