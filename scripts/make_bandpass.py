@@ -171,7 +171,7 @@ if __name__ == "__main__":
         nu_f, R_f = raw[:, 0], raw[:, args.column]
         W_f = np.abs(R_f * dBdT(nu_f))
         inside = (nu_f >= grid[0]) & (nu_f <= grid[-1])
-        lost = 1.0 - np.trapezeoid(W_f[inside], nu_f[inside]) / np.trapezoid(W_f, nu_f)
+        lost = 1.0 - np.trapezoid(W_f[inside], nu_f[inside]) / np.trapezoid(W_f, nu_f)
         if lost > 1e-4:
             print("  WARNING: %s loses %.3f%% of its band integral outside "
                   "%.1f-%.1f GHz; widen with --numin/--numax"
