@@ -1,4 +1,5 @@
 import argparse
+import sys
 import yaml
 
 import numpy as np
@@ -196,7 +197,23 @@ def main():
 		#prepare bandpass if its not None
 		if params['bandpass']:
 			if rank==0: print("Using bandpasses")
-			bandpass = np.load(params['bandpass']).astype(np.float64)
+			bandpass = np.ascontiguousarray(np.load(params['bandpass']),dtype=np.float64)
+			if bandpass.ndim != 3 or bandpass.shape[2] != 2:
+				exit('bandpass array must have shape (Nfreqs,N_individual_freqs,2), got %s'%str(bandpass.shape))
+			if bandpass.shape[0] != Nfreqs:
+				# Nfreqs comes from params["freqs"], which only labels the output files when
+				# a bandpass is used. If the two disagree the C loop indexes past the end of
+				# the array (Nfreqs too large) or silently drops bands (Nfreqs too small).
+				exit('bandpass has %i bands but freqs has %i entries; freqs must list one label (e.g. the band centre) per bandpass'%(bandpass.shape[0],Nfreqs))
+			if not np.all(np.diff(bandpass[:,:,0],axis=1) >= 0.0):
+				exit('bandpass frequencies must be sorted in ascending order along axis 1')
+			# a (nu=0,W=0) padding row is harmless, a nu=0 row with weight is not
+			if np.any((bandpass[:,:,0] <= 0.0) & (bandpass[:,:,1] != 0.0)):
+				exit('bandpass has non-zero weight at nu<=0; pad with zero weight, or by repeating the last frequency')
+			if rank==0:
+				nu_bar = np.sum(bandpass[:,:,0]*bandpass[:,:,1],axis=1)/np.sum(bandpass[:,:,1],axis=1)
+				for i in range(Nfreqs):
+					print('  band %i (label %.1f GHz): weight-column centroid %.2f GHz, %i non-zero samples'%(i,freq_array[i],nu_bar[i],np.count_nonzero(bandpass[i,:,1])))
 			N_freqs_individual = int(bandpass.shape[1])
 
 		for n_rank,n_general in enumerate(fils_indices_split_rank):
