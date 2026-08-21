@@ -764,8 +764,9 @@ static PyObject *Paint_Filament(PyObject *self, PyObject *args){
         double *freqs_arr_ = PyArray_DATA(freqs_arr);
         int Nfreqs_ = (int) PyLong_AsLong(Nfreqs);
         double x_d_353 = H_PLANCK*353.0*1.e9/(K_BOLTZ*Tdust);
-        // The conversion is 
-        double thermo_2_rj_353 = 0.0774279729042878 ; // this is fixed for 353 GHz
+        // The conversion is
+        double x_cmb_353 = H_PLANCK*353.0e9/(K_BOLTZ*T_CMB);
+        double thermo_2_rj_353 = pow(x_cmb_353,2)*exp(x_cmb_353)/pow(exp(x_cmb_353)-1.0,2);
         // the sed factor for 353 GHz
         double sed_factor_353 = pow(353*1e9,betadust+1.0)/(exp(x_d_353)-1.0) / thermo_2_rj_353 ;
         double *sed_factor_nu = calloc(Nfreqs_,sizeof(double));
@@ -1058,7 +1059,8 @@ static PyObject *Paint_Filament_bandpass(PyObject *self, PyObject *args){
         int Nfreqs_ = (int) PyLong_AsLong(Nfreqs);
         double x_d_353 = H_PLANCK*353.0*1.e9/(K_BOLTZ*Tdust);
         // The conversion is 
-        double thermo_2_rj_353 = 0.0774279729042878 ; // this is fixed for 353 GHz
+        double x_cmb_353 = H_PLANCK*353.0e9/(K_BOLTZ*T_CMB);
+        double thermo_2_rj_353 = pow(x_cmb_353,2)*exp(x_cmb_353)/pow(exp(x_cmb_353)-1.0,2);
         // the sed factor for 353 GHz
         double sed_factor_353 = pow(353*1e9,betadust+1.0)/(exp(x_d_353)-1.0) / thermo_2_rj_353 ;
         double *sed_factor_nu = calloc(Nfreqs_,sizeof(double));
@@ -1074,6 +1076,11 @@ static PyObject *Paint_Filament_bandpass(PyObject *self, PyObject *args){
                 double thermo_2_rj = pow(x_cmb,2) * exp(x_cmb) / pow(exp(x_cmb) - 1.0,2) ; // multiplying by this factor transform thermo 2 RJ units, divide for the reverse conversion
                 sed_factor_nu[n] += (pow(nu_individual*1e9,betadust+1.0)/(exp(x_d_nu)-1.0)/thermo_2_rj/sed_factor_353)*(bandpass_individual)*(nu_individual_plusone-nu_individual)   ;
 				weight_sum += (bandpass_individual)*(nu_individual_plusone-nu_individual) ;
+            }
+            if (weight_sum == 0.0){
+                printf("Bandpass %i has zero total weight (N_individual_freqs=%i), exiting ...\n",n,N_individual_freqs_);
+                free(sed_factor_nu);
+                exit(EXIT_FAILURE);
             }
 			sed_factor_nu[n] /= weight_sum;
         }
@@ -1357,7 +1364,8 @@ static PyObject *Paint_Filament_Shells(PyObject *self, PyObject *args){
         int Nfreqs_ = (int) PyLong_AsLong(Nfreqs);
         double x_d_353 = H_PLANCK*353.0*1.e9/(K_BOLTZ*Tdust);
         // The conversion is 
-        double thermo_2_rj_353 = 0.0774279729042878 ; // this is fixed for 353 GHz
+        double x_cmb_353 = H_PLANCK*353.0e9/(K_BOLTZ*T_CMB);
+        double thermo_2_rj_353 = pow(x_cmb_353,2)*exp(x_cmb_353)/pow(exp(x_cmb_353)-1.0,2);
         // the sed factor for 353 GHz
         double sed_factor_353 = pow(353*1e9,betadust+1.0)/(exp(x_d_353)-1.0) / thermo_2_rj_353 ;
         double *sed_factor_nu = calloc(Nfreqs_,sizeof(double));
@@ -1667,7 +1675,8 @@ static PyObject *Paint_Filament_Moments(PyObject *self, PyObject *args){
         int Nfreqs_ = (int) PyLong_AsLong(Nfreqs);
         double x_d_353 = H_PLANCK*353.0*1.e9/(K_BOLTZ*Tdust);
         // The conversion is 
-        double thermo_2_rj_353 = 0.0774279729042878 ; // this is fixed for 353 GHz
+        double x_cmb_353 = H_PLANCK*353.0e9/(K_BOLTZ*T_CMB);
+        double thermo_2_rj_353 = pow(x_cmb_353,2)*exp(x_cmb_353)/pow(exp(x_cmb_353)-1.0,2);
         // the sed factor for 353 GHz
         double sed_factor_353 = pow(353*1e9,betadust+1.0)/(exp(x_d_353)-1.0) / thermo_2_rj_353 ;
         double *sed_factor_nu = calloc(Nfreqs_,sizeof(double));
